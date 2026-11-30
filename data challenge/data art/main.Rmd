@@ -1,0 +1,576 @@
+---
+title: "main"
+output:
+  html_document:
+    theme: spacelab
+    highlight: pygments
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 8, fig.height = 4.5,
+                      dev = "ragg_png")   # ragg disegna anche il "₂" di CO₂ nei grafici
+```
+
+## Importare e ordinare i dati
+
+```{r libraries}
+library(tidyverse)   # readr, tidyr, dplyr, stringr, ggplot2
+library(modelr)      # modelli lineari
+library(ineq)        # curva di Lorenz
+
+# numeri all'italiana nel testo: 1.234,5
+num <- function(x, digits = 1) {
+  format(round(x, digits), big.mark = ".", decimal.mark = ",", nsmall = digits)
+}
+
+# colori dei combustibili e della popolazione
+fuel_colors <- c(carbone = "#F2A14B", petrolio = "#FF73FE", gas = "#46C1E2", altro = "#9AC045")
+people_color <- "#4BADA6"
+```
+
+Il file è la copia del dataset OWID usata in tutto il progetto (cartella `carbon-tunnel/data`).
+
+```{r import}
+co2_raw <- read_csv("../carbon-tunnel/data/owid-co2-data.csv")
+```
+
+Il dataset ha `r num(nrow(co2_raw), 0)` righe e `r ncol(co2_raw)` colonne: una riga per ogni paese (o regione) e anno.
+Non tutte le righe sono paesi. Quelle senza codice ISO sono **aggregati**: il mondo, i continenti, i gruppi di
+reddito, l'aviazione e la navigazione internazionali.
+
+```{r entities}
+co2_raw |>
+  mutate(type = ifelse(is.na(iso_code), "aggregato", "paese")) |>
+  count(type, country) |>          # una riga per ogni coppia tipo-entità
+  group_by(type) |>
+  summarise(entities = n())        # quante entità distinte per tipo
+```
+
+L'analisi usa tre livelli: il mondo, i sei continenti e i paesi. Costruiamo una tabella per ciascuno.
+
+```{r tables}
+# 1. il mondo, dal 1750 (il primo anno con dati)
+world <- co2_raw |>
+  filter(country == "World", year >= 1750) |>
+  arrange(year) |>
+  mutate(coal_co2 = ifelse(is.na(coal_co2), 0, coal_co2),   # prima del 1855 il petrolio non c'è: 0, non NA
+         oil_co2  = ifelse(is.na(oil_co2), 0, oil_co2),
+         gas_co2  = ifelse(is.na(gas_co2), 0, gas_co2)) |>
+  select(year, population, co2, cumulative_co2, coal_co2, oil_co2, gas_co2,
+         co2_including_luc, cumulative_co2_including_luc,
+         temperature_change_from_co2, temperature_change_from_ghg)
+
+# 2. i sei continenti OWID
+continent_names <- c("Europe", "Asia", "Oceania", "Africa", "South America", "North America")
+
+continents <- co2_raw |>
+  filter(country %in% continent_names, year >= 1750) |>
+  mutate(co2 = ifelse(is.na(co2), 0, co2),
+         cumulative_co2 = ifelse(is.na(cumulative_co2), 0, cumulative_co2),
+         per_capita = co2 * 10^6 / population) |>        # da milioni di tonnellate a tonnellate a persona
+  select(continent = country, year, population, co2, cumulative_co2, per_capita)
+
+# 3. i paesi: le righe con un codice ISO
+countries <- co2_raw |>
+  filter(!is.na(iso_code)) |>
+  select(country, year, population, co2, consumption_co2)
+```
+
+Le colonne `coal_co2`, `oil_co2` e `gas_co2` non sono tre variabili diverse: sono i valori di **una** variabile, il
+combustibile. Per i grafici sui combustibili serve la forma *tidy*, con una riga per anno e combustibile. "Altro" è
+quello che resta: cemento, gas bruciato nei pozzi (*flaring*) e altre industrie.
+
+```{r fuels}
+fuels <- world |>
+  mutate(carbone = coal_co2,
+         petrolio = oil_co2,
+         gas = gas_co2,
+         altro = co2 - coal_co2 - oil_co2 - gas_co2) |>
+  select(year, co2, carbone, petrolio, gas, altro) |>
+  pivot_longer(carbone:altro, names_to = "fuel", values_to = "fuel_co2") |>
+  mutate(share = fuel_co2 / co2 * 100)
+
+fuels
+```
+
+---
+
+## Domanda 1. Quanta CO₂ ha emesso il mondo, anno per anno, dal 1750 al 2025?
+
+```{r q1-data}
+co2_1750 <- world |> filter(year == 1750) |> pull(co2)
+co2_1850 <- world |> filter(year == 1850) |> pull(co2)
+co2_1950 <- world |> filter(year == 1950) |> pull(co2)
+co2_2025 <- world |> filter(year == 2025) |> pull(co2)
+
+peak_year <- world |> arrange(desc(co2)) |> slice_head(n = 1) |> pull(year)
+
+# anni dopo il 1950 in cui il mondo ha emesso meno dell'anno prima
+years_down <- world |>
+  mutate(change = co2 - lag(co2)) |>
+  filter(year > 1950, change < 0)
+```
+
+```{r q1-plot}
+ggplot(data = world) +
+  geom_line(mapping = aes(x = year, y = co2 / 1000)) +
+  labs(title = "Le emissioni annue di CO₂ del mondo",
+       x = "anno",
+       y = "CO₂ emessa nell'anno (miliardi di t)") +
+  theme_minimal()
+```
+
+**Risposta.** Nel 1750 il mondo emetteva `r num(co2_1750)` milioni di tonnellate di CO₂, nel 1850
+`r num(co2_1850, 0)`, nel 1950 `r num(co2_1950, 0)` e nel 2025 `r num(co2_2025, 0)`: dal 1950 le emissioni sono
+cresciute di `r num(co2_2025 / co2_1950)` volte. Il massimo è nel `r peak_year`, l'ultimo anno: le emissioni non hanno
+ancora smesso di crescere. Dopo il 1950 sono calate solo in `r nrow(years_down)` anni
+(`r paste(years_down$year, collapse = ", ")`), quasi sempre durante una crisi: gli shock petroliferi, la fine
+dell'Unione Sovietica, la crisi finanziaria del 2009, la pandemia del 2020. Ogni volta la crescita è ripartita.
+
+---
+
+## Domanda 2. Quando è stata emessa la CO₂ di tutta la storia?
+
+```{r q2-data}
+world <- world |>
+  mutate(cum_share = cumulative_co2 / max(cumulative_co2))   # quota del totale 1750-2025
+
+half_year <- world |> filter(cum_share >= 0.5) |> slice_head(n = 1) |> pull(year)
+first_century <- world |> filter(year == 1849) |> pull(cum_share)
+total_gt <- world |> filter(year == 2025) |> pull(cumulative_co2) / 1000
+
+half <- tibble(x = half_year, y = 50)
+```
+
+```{r q2-plot}
+ggplot(data = world) +
+  geom_line(mapping = aes(x = year, y = cum_share * 100), linewidth = 0.9) +
+  geom_hline(yintercept = 50, linetype = "dashed", colour = "grey60") +
+  geom_segment(data = half, mapping = aes(x = x, y = 0, xend = x, yend = y), linetype = "dotted") +
+  labs(title = "Metà della CO₂ di tutta la storia è stata emessa dal 1996",
+       x = "anno", y = "CO₂ accumulata (% del totale 1750-2025)") +
+  theme_minimal()
+```
+
+**Risposta.** Dal 1750 al 2025 l'umanità ha emesso `r num(total_gt, 0)` miliardi di tonnellate di CO₂ da combustibili
+fossili e industria. Nel primo secolo (1750-1849) ne è uscito solo lo `r num(first_century * 100, 2)`%. Metà del totale
+è stata raggiunta nel `r half_year`: l'altra metà è stata emessa negli ultimi `r 2025 - half_year + 1` anni.
+
+Confrontiamo, per tre periodi, la quota di anni e la quota di CO₂ emessa.
+
+```{r q2-periods}
+periods <- world |>
+  mutate(period = ifelse(year < 1850, "1750-1849", ifelse(year < 1950, "1850-1949", "1950-2025"))) |>
+  group_by(period) |>
+  summarise(years = n(), co2 = sum(co2)) |>
+  mutate(years_pct = years / sum(years) * 100,
+         co2_pct = co2 / sum(co2) * 100)
+
+periods
+```
+
+```{r q2-periods-plot}
+periods |>
+  pivot_longer(c(years_pct, co2_pct), names_to = "measure", values_to = "pct") |>
+  mutate(measure = factor(measure, levels = c("years_pct", "co2_pct"))) |>   # ordine delle barre
+  ggplot() +
+  geom_col(mapping = aes(x = period, y = pct, fill = measure), position = "dodge") +
+  scale_fill_manual(values = c(years_pct = "grey60", co2_pct = "#F2A14B"),
+                    labels = c(years_pct = "anni", co2_pct = "CO₂ emessa")) +
+  labs(title = "Pochi anni recenti contengono quasi tutta la CO₂",
+       x = NULL, y = "% del totale 1750-2025", fill = NULL) +
+  theme_minimal()
+```
+
+Il primo secolo è il `r num(periods$years_pct[1], 0)`% degli anni ma contiene lo `r num(periods$co2_pct[1], 2)`% della
+CO₂. Gli anni dal 1950 sono il `r num(periods$years_pct[3], 0)`% ma contengono l'`r num(periods$co2_pct[3], 0)`% della
+CO₂.
+
+---
+
+## Domanda 3. Da quali combustibili viene la CO₂?
+
+```{r q3-data}
+coal_below_half <- world |> filter(coal_co2 / co2 < 0.5) |> slice_head(n = 1) |> pull(year)
+
+oil_over_coal <- world |>
+  filter(oil_co2 > coal_co2) |>
+  summarise(first = min(year), last = max(year), years = n())
+
+fuels_2025 <- fuels |> filter(year == 2025) |> select(fuel, fuel_co2, share)
+fuels_2025
+```
+
+```{r q3-plot}
+ggplot(data = filter(fuels, year >= 1850)) +
+  geom_line(mapping = aes(x = year, y = share, colour = fuel), linewidth = 0.9) +
+  scale_colour_manual(values = fuel_colors, breaks = c("carbone", "petrolio", "gas", "altro")) +
+  labs(title = "La quota di ogni combustibile sulle emissioni dell'anno",
+       x = "anno", y = "% della CO₂ dell'anno", colour = "combustibile") +
+  theme_minimal()
+```
+
+**Risposta.** Fino al 1850 la CO₂ viene tutta dal carbone. Il carbone scende sotto la metà solo nel
+`r coal_below_half`. Il petrolio lo supera dal `r oil_over_coal$first` al `r oil_over_coal$last`, poi il carbone torna
+primo con la crescita dell'Asia. Nel 2025 il carbone vale il
+`r num(fuels_2025 |> filter(fuel == "carbone") |> pull(share), 0)`%, il petrolio il
+`r num(fuels_2025 |> filter(fuel == "petrolio") |> pull(share), 0)`%, il gas il
+`r num(fuels_2025 |> filter(fuel == "gas") |> pull(share), 0)`% e il resto il
+`r num(fuels_2025 |> filter(fuel == "altro") |> pull(share), 0)`%. Nessun combustibile è stato sostituito: si sono
+sommati.
+
+---
+
+## Domanda 4. Quali continenti emettono di più?
+
+OWID usa sei continenti: la Russia è in Europa, il Medio Oriente in Asia, America centrale e Caraibi nel Nord America.
+
+```{r q4-data}
+continents_wide <- continents |>
+  select(continent, year, co2) |>
+  pivot_wider(names_from = continent, values_from = co2)
+
+na_over_europe <- continents_wide |> filter(`North America` > Europe) |> slice_head(n = 1) |> pull(year)
+asia_over_na <- continents_wide |> filter(year > 1900, Asia > `North America`) |> slice_head(n = 1) |> pull(year)
+asia_over_europe <- continents_wide |> filter(year > 1900, Asia > Europe) |> slice_head(n = 1) |> pull(year)
+
+transport_2025 <- 1 - (continents |> filter(year == 2025) |> pull(co2) |> sum()) / co2_2025
+```
+
+```{r q4-plot}
+ggplot(data = filter(continents, year >= 1850)) +
+  geom_line(mapping = aes(x = year, y = co2 / 1000, colour = continent), linewidth = 0.9) +
+  labs(title = "Le emissioni annue di ogni continente",
+       x = "anno", y = "CO₂ emessa nell'anno (miliardi di t)", colour = "continente") +
+  theme_minimal()
+```
+
+**Risposta.** Per più di un secolo le emissioni sono una storia di Europa e Nord America; il Nord America supera
+l'Europa dal `r na_over_europe`. L'Asia sorpassa il Nord America nel `r asia_over_na` e l'Europa nel
+`r asia_over_europe`, poi cresce come nessun altro. Europa e Nord America hanno raggiunto il massimo e ora scendono.
+Il `r num(transport_2025 * 100)`% della CO₂ mondiale non appartiene a nessun continente: sono aviazione e navigazione
+internazionali.
+
+---
+
+## Domanda 5. Ogni continente emette in proporzione alla sua popolazione?
+
+```{r q5-data}
+shares_2025 <- continents |>
+  filter(year == 2025) |>
+  mutate(population_pct = population / sum(population) * 100,
+         co2_pct = co2 / sum(co2) * 100,
+         ratio = co2_pct / population_pct) |>   # > 1: emette più della sua quota di persone
+  select(continent, population_pct, co2_pct, ratio) |>
+  arrange(desc(co2_pct))
+
+shares_2025
+```
+
+```{r q5-plot}
+shares_2025 |>
+  pivot_longer(c(population_pct, co2_pct), names_to = "measure", values_to = "pct") |>
+  mutate(measure = factor(measure, levels = c("population_pct", "co2_pct"))) |>
+  ggplot() +
+  geom_col(mapping = aes(x = reorder(continent, -pct), y = pct, fill = measure), position = "dodge") +
+  scale_fill_manual(values = c(population_pct = people_color, co2_pct = "grey30"),
+                    labels = c(population_pct = "popolazione", co2_pct = "CO₂ emessa")) +
+  labs(title = "Nel 2025: quota di popolazione e quota di CO₂ di ogni continente",
+       x = NULL, y = "% del totale dei sei continenti", fill = NULL) +
+  theme_minimal()
+```
+
+```{r q5-values, include=FALSE}
+africa <- shares_2025 |> filter(continent == "Africa")
+north_america <- shares_2025 |> filter(continent == "North America")
+asia <- shares_2025 |> filter(continent == "Asia")
+```
+
+**Risposta.** No. L'Africa ha il `r num(africa$population_pct)`% delle persone ma emette il `r num(africa$co2_pct)`%
+della CO₂; il Nord America ha il `r num(north_america$population_pct)`% delle persone ed emette il
+`r num(north_america$co2_pct)`%, cioè `r num(north_america$ratio)` volte la sua quota. L'Asia è il caso più
+interessante: emette il `r num(asia$co2_pct, 0)`% della CO₂, ma ha anche il `r num(asia$population_pct, 0)`% delle
+persone, quindi emette quasi esattamente quanto la sua quota.
+
+---
+
+## Domanda 6. Quanta CO₂ emette una persona in ogni continente?
+
+```{r q6-data}
+peaks <- continents |>
+  filter(year >= 1850) |>
+  group_by(continent) |>
+  arrange(desc(per_capita)) |>
+  slice_head(n = 1) |>                 # l'anno del massimo di ogni continente
+  select(continent, peak_year = year, peak = per_capita)
+
+per_capita_2025 <- continents |>
+  filter(year == 2025) |>
+  select(continent, per_capita_2025 = per_capita)
+
+peaks |>
+  left_join(per_capita_2025, join_by(continent)) |>
+  arrange(desc(per_capita_2025))
+
+world_pc_2025 <- world |> filter(year == 2025) |> mutate(pc = co2 * 10^6 / population) |> pull(pc)
+
+# il primo anno in cui un europeo emetteva quanto un africano di oggi
+africa_pc_2025 <- per_capita_2025 |> filter(continent == "Africa") |> pull(per_capita_2025)
+europe_same <- continents |>
+  filter(continent == "Europe", per_capita >= africa_pc_2025) |>
+  slice_head(n = 1) |>
+  pull(year)
+```
+
+```{r q6-plot}
+ggplot(data = filter(continents, year >= 1850)) +
+  geom_line(mapping = aes(x = year, y = per_capita, colour = continent), linewidth = 0.9) +
+  geom_line(data = filter(world, year >= 1850),
+            mapping = aes(x = year, y = co2 * 10^6 / population), linetype = "dashed") +
+  labs(title = "Tonnellate di CO₂ a persona (tratteggio: il mondo)",
+       x = "anno", y = "t di CO₂ a persona", colour = "continente") +
+  theme_minimal()
+```
+
+**Risposta.** Un nordamericano emetteva `r num(peaks |> filter(continent == "North America") |> pull(peak))` t nel
+`r peaks |> filter(continent == "North America") |> pull(peak_year)` e
+`r num(per_capita_2025 |> filter(continent == "North America") |> pull(per_capita_2025))` t oggi; un europeo è sceso da
+`r num(peaks |> filter(continent == "Europe") |> pull(peak))` t
+(`r peaks |> filter(continent == "Europe") |> pull(peak_year)`) a
+`r num(per_capita_2025 |> filter(continent == "Europe") |> pull(per_capita_2025))`. Un asiatico è al suo massimo,
+`r num(per_capita_2025 |> filter(continent == "Asia") |> pull(per_capita_2025))` t, appena sopra la media mondiale
+(`r num(world_pc_2025)` t). Un africano emette `r num(africa_pc_2025)` t, quanto un europeo del `r europe_same`.
+
+---
+
+## Domanda 7. Chi ha emesso la CO₂ che si è accumulata?
+
+Il clima risponde alla CO₂ accumulata, non a quella di un solo anno (domanda 8). Quindi conta anche la storia.
+
+```{r q7-data}
+history_2025 <- continents |>
+  filter(year == 2025) |>
+  mutate(population_pct = population / sum(population) * 100,
+         cumulative_pct = cumulative_co2 / sum(cumulative_co2) * 100,
+         t_per_person = cumulative_co2 * 10^6 / population) |>   # t storiche per ogni abitante di oggi
+  select(continent, population_pct, cumulative_pct, t_per_person) |>
+  arrange(desc(cumulative_pct))
+
+history_2025
+
+west <- history_2025 |> filter(continent == "Europe" | continent == "North America")
+
+# da quando il cumulato dell'Asia supera quello dell'Europa
+asia_first_cumulative <- continents |>
+  select(continent, year, cumulative_co2) |>
+  pivot_wider(names_from = continent, values_from = cumulative_co2) |>
+  filter(year > 1900, Asia > Europe) |>
+  slice_head(n = 1) |>
+  pull(year)
+```
+
+```{r q7-plot}
+history_2025 |>
+  pivot_longer(c(population_pct, cumulative_pct), names_to = "measure", values_to = "pct") |>
+  mutate(measure = factor(measure, levels = c("population_pct", "cumulative_pct"))) |>
+  ggplot() +
+  geom_col(mapping = aes(x = reorder(continent, -pct), y = pct, fill = measure), position = "dodge") +
+  scale_fill_manual(values = c(population_pct = people_color, cumulative_pct = "#4A3F3D"),
+                    labels = c(population_pct = "popolazione 2025", cumulative_pct = "CO₂ accumulata 1750-2025")) +
+  labs(title = "Chi ha riempito l'atmosfera",
+       x = NULL, y = "% del totale dei sei continenti", fill = NULL) +
+  theme_minimal()
+```
+
+**Risposta.** Europa e Nord America, con il `r num(sum(west$population_pct), 0)`% della popolazione di oggi, hanno
+emesso il `r num(sum(west$cumulative_pct), 0)`% di tutta la CO₂ accumulata. Divisa per gli abitanti di oggi, la storia
+pesa `r num(history_2025 |> filter(continent == "North America") |> pull(t_per_person), 0)` t su ogni nordamericano e
+`r num(history_2025 |> filter(continent == "Africa") |> pull(t_per_person), 0)` t su ogni africano. L'Asia è prima
+anche nel cumulato, ma solo dal `r asia_first_cumulative` e con molte più persone.
+
+---
+
+## Domanda 8. Il riscaldamento segue le emissioni dell'anno o la CO₂ accumulata?
+
+OWID fornisce `temperature_change_from_co2`, il riscaldamento globale dovuto alla CO₂, fino al 2024. Attenzione: non è
+una temperatura misurata con i termometri, ma una stima calcolata da Jones et al. con un modello climatico semplice. La
+CO₂ conta anche quella del cambio d'uso del suolo (deforestazione), quindi la confrontiamo con
+`cumulative_co2_including_luc`.
+
+```{r q8-data}
+warming <- world |>
+  filter(!is.na(temperature_change_from_co2)) |>
+  mutate(temp = temperature_change_from_co2,
+         annual_gt = co2_including_luc / 1000,
+         cumulative_gt = cumulative_co2_including_luc / 1000,
+         fossil_cumulative_gt = cumulative_co2 / 1000)
+
+# primo indizio: negli anni in cui le emissioni fossili calano, il riscaldamento cala?
+warming |>
+  mutate(change_co2 = co2 - lag(co2),
+         change_temp = temp - lag(temp)) |>
+  filter(change_co2 < 0) |>
+  summarise(years_with_less_co2 = n(),
+            years_with_less_warming = sum(change_temp < 0))
+```
+
+Nessuno. Ora i grafici: a sinistra il riscaldamento contro la CO₂ accumulata, a destra contro le emissioni dell'anno.
+
+```{r q8-plot}
+warming |>
+  select(year, temp, annual_gt, cumulative_gt) |>
+  pivot_longer(c(annual_gt, cumulative_gt), names_to = "measure", values_to = "gt") |>
+  mutate(measure = ifelse(measure == "annual_gt",
+                          "CO₂ emessa nell'anno (miliardi di t)",
+                          "CO₂ accumulata (miliardi di t)")) |>
+  ggplot() +
+  geom_path(mapping = aes(x = gt, y = temp), colour = "grey60") +
+  geom_point(mapping = aes(x = gt, y = temp, colour = year), size = 1) +
+  facet_wrap(~ measure, scales = "free_x") +
+  labs(title = "Riscaldamento dovuto alla CO₂, 1851-2024",
+       x = NULL, y = "°C", colour = "anno") +
+  theme_minimal()
+```
+
+A sinistra i punti stanno su una retta. A destra la curva torna indietro ogni volta che le emissioni calano (guerre,
+crisi, 2020), ma il riscaldamento continua a salire. Misuriamolo con tre modelli lineari.
+
+```{r q8-models}
+mod_annual <- lm(temp ~ annual_gt, data = warming)
+mod_cumulative <- lm(temp ~ cumulative_gt, data = warming)
+mod_fossil <- lm(temp ~ fossil_cumulative_gt, data = warming)
+
+bind_rows(
+  broom::glance(mod_annual) |> mutate(model = "emissioni dell'anno"),
+  broom::glance(mod_cumulative) |> mutate(model = "CO₂ accumulata (con il suolo)"),
+  broom::glance(mod_fossil) |> mutate(model = "CO₂ accumulata (solo combustibili fossili e industria)")
+) |>
+  select(model, r.squared, sigma)     # sigma: errore tipico del modello, in °C
+
+slope <- broom::tidy(mod_cumulative) |> filter(term == "cumulative_gt") |> pull(estimate)
+```
+
+I residui dicono dove ogni modello sbaglia.
+
+```{r q8-residuals}
+warming |>
+  add_residuals(mod_annual, var = "annual") |>
+  add_residuals(mod_cumulative, var = "cumulative") |>
+  pivot_longer(c(annual, cumulative), names_to = "model", values_to = "resid") |>
+  mutate(model = ifelse(model == "annual", "modello: emissioni dell'anno", "modello: CO₂ accumulata")) |>
+  ggplot() +
+  geom_ref_line(h = 0) +
+  geom_line(mapping = aes(x = year, y = resid)) +
+  facet_wrap(~ model, ncol = 1) +
+  labs(title = "Residui: riscaldamento reale meno previsto",
+       x = "anno", y = "residuo (°C)") +
+  theme_minimal()
+```
+
+**Risposta.** Il riscaldamento segue la CO₂ accumulata. Con il cumulato il modello spiega il
+`r num(broom::glance(mod_cumulative)$r.squared * 100, 2)`% della variabilità e sbaglia in media di
+`r num(broom::glance(mod_cumulative)$sigma, 3)` °C; ogni 1.000 miliardi di tonnellate aggiungono
+`r num(slope * 1000, 2)` °C, in linea con la stima dell'IPCC (la TCRE, circa 0,45 °C ogni 1.000 miliardi di
+tonnellate). Con le emissioni dell'anno l'errore è
+`r num(broom::glance(mod_annual)$sigma / broom::glance(mod_cumulative)$sigma, 0)` volte più grande e i residui hanno un
+andamento regolare: il modello sbaglia in modo sistematico. Contando solo la CO₂ da combustibili fossili e industria
+il modello spiega il `r num(broom::glance(mod_fossil)$r.squared * 100, 1)`%, perché nell'Ottocento la deforestazione
+pesava più dei combustibili. Poiché il dato viene da un modello climatico, questo grafico verifica che i numeri sono
+coerenti con la fisica, non la dimostra da zero.
+
+---
+
+## Domanda 9. Quanto è diseguale la CO₂ fra le persone del mondo?
+
+Ordiniamo i paesi dal più "pulito" al più "sporco" per tonnellate a persona e pesiamo ogni paese con la sua
+popolazione: la **curva di Lorenz** dice quale quota della CO₂ emette ogni quota di persone.
+
+```{r q9-data}
+people_2025 <- countries |>
+  filter(year == 2025, !is.na(co2), !is.na(population), population > 0) |>
+  mutate(per_capita = co2 * 10^6 / population)
+
+lc <- Lc(people_2025$per_capita, n = people_2025$population)   # n = popolazione di ogni paese
+lorenz <- tibble(p = lc$p, L = lc$L)
+
+# quota della CO₂ emessa dalla frazione x di persone che emette meno. Dentro un paese tutti hanno la stessa
+# media, quindi fra due punti la curva è una retta: si interpola fra il punto prima e quello dopo x
+bottom_share <- function(x) {
+  before <- lorenz |> filter(p <= x) |> arrange(desc(p)) |> slice_head(n = 1)
+  after <- lorenz |> filter(p >= x) |> slice_head(n = 1)
+  ifelse(after$p == before$p, before$L,
+         before$L + (x - before$p) * (after$L - before$L) / (after$p - before$p))
+}
+
+bottom_half <- bottom_share(0.5)       # la metà che emette meno
+top_tenth <- 1 - bottom_share(0.9)     # il 10% che emette di più
+
+# Gini = doppio dell'area fra la diagonale e la curva (area sotto la curva con i trapezi)
+gini <- lorenz |>
+  mutate(area = (p - lag(p)) * (L + lag(L)) / 2) |>
+  summarise(gini = 1 - 2 * sum(area, na.rm = TRUE)) |>
+  pull(gini)
+
+half <- tibble(x = 0.5, y = bottom_half)
+```
+
+```{r q9-plot, fig.width = 6, fig.height = 5.5}
+ggplot(data = lorenz) +
+  geom_line(mapping = aes(x = p, y = L), linewidth = 0.9) +
+  geom_abline(intercept = 0, slope = 1, linetype = "dashed") +
+  geom_segment(data = half, mapping = aes(x = x, y = 0, xend = x, yend = y), linetype = "dotted") +
+  labs(title = "Curva di Lorenz della CO₂ nel 2025",
+       x = "quota cumulata della popolazione (da chi emette meno a persona)",
+       y = "quota cumulata della CO₂") +
+  theme_minimal()
+```
+
+**Risposta.** Con i `r nrow(people_2025)` paesi del dataset, nel 2025 la metà della popolazione mondiale che emette meno
+produce solo il `r num(bottom_half * 100)`% della CO₂, mentre il 10% che emette di più ne produce il
+`r num(top_tenth * 100)`%. Il coefficiente di Gini è `r num(gini, 2)`. È una stima per difetto: ogni paese conta con
+la sua media, quindi la disuguaglianza dentro i paesi (fra ricchi e poveri dello stesso paese) non si vede.
+
+---
+
+## Domanda 10. Le emissioni "territoriali" raccontano tutta la storia?
+
+Quasi tutto il dataset usa emissioni **territoriali**: la CO₂ viene attribuita al paese in cui è emessa. Le emissioni
+**di consumo** la attribuiscono al paese che consuma i beni: se l'Italia compra un telefono fatto in Cina, la CO₂ della
+fabbrica passa all'Italia. OWID ha queste stime per
+`r countries |> filter(year == 2024, !is.na(consumption_co2)) |> nrow()` paesi, dal
+`r countries |> filter(!is.na(consumption_co2)) |> summarise(first = min(year)) |> pull(first)` al 2024.
+
+```{r q10-data}
+trade_2024 <- countries |>
+  filter(year == 2024, !is.na(consumption_co2)) |>
+  arrange(desc(co2)) |>
+  slice_head(n = 12) |>               # i 12 paesi che emettono di più
+  mutate(difference_pct = (consumption_co2 - co2) / co2 * 100)
+
+trade_2024
+```
+
+```{r q10-plot}
+ggplot(data = trade_2024) +
+  geom_col(mapping = aes(x = reorder(country, difference_pct), y = difference_pct,
+                         fill = difference_pct > 0)) +
+  geom_hline(yintercept = 0) +
+  coord_flip() +
+  scale_fill_manual(values = c(`TRUE` = "#4A3F3D", `FALSE` = "grey70"),
+                    labels = c(`TRUE` = "consuma più CO₂ di quella che emette",
+                               `FALSE` = "emette CO₂ per beni consumati altrove")) +
+  labs(title = "Emissioni di consumo rispetto a quelle territoriali, 2024",
+       x = NULL, y = "differenza (%)", fill = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+**Risposta.** Le differenze sono grandi. Consumano più CO₂ di quella che emettono la Germania
+(+`r num(trade_2024 |> filter(country == "Germany") |> pull(difference_pct), 0)`%), il Giappone
+(+`r num(trade_2024 |> filter(country == "Japan") |> pull(difference_pct), 0)`%) e gli Stati Uniti
+(+`r num(trade_2024 |> filter(country == "United States") |> pull(difference_pct), 0)`%). Emettono più di quanto
+consumano la Cina (`r num(trade_2024 |> filter(country == "China") |> pull(difference_pct), 0)`%) e l'India
+(`r num(trade_2024 |> filter(country == "India") |> pull(difference_pct), 0)`%): una parte delle emissioni asiatiche
+serve a produrre beni per Europa e Nord America.
+
+---
